@@ -15,9 +15,10 @@ WORKLOADS = [
 
 MAX_ITERS = 10
 SEED = 42
+CORRECTNESS_SEEDS = [42, 137, 271]  # test correctness across multiple seeds
 NUM_WARMUP = 3
 NUM_TIMED = 10
-INERTIA_TOL = 0.01  # 1% relative error allowed
+INERTIA_TOL = 0.003  # 0.3% relative error — prevents partial-iteration shortcuts
 
 DTYPE = torch.float16
 DEVICE = "cuda"
@@ -106,26 +107,56 @@ def main():
         print(f"{'='*60}", file=sys.stderr)
 
         try:
-            # 1. Generate data with per-workload seed
+            # 1. Correctness check across multiple seeds (prevents seed-specific shortcuts)
+            correctness_ok = True
+            for cseed in CORRECTNESS_SEEDS:
+                gen_c = torch.Generator(device=DEVICE)
+                gen_c.manual_seed(cseed + idx)
+                xc = torch.randn(B, N, D, device=DEVICE, dtype=DTYPE, generator=gen_c)
+                indices_c = torch.randint(0, N, (B, K), device=DEVICE, generator=gen_c)
+                init_c = xc.gather(1, indices_c.unsqueeze(-1).expand(-1, -1, D)).clone()
+
+                ref_ids_c, ref_cents_c = run_reference(xc, init_c, K)
+                ref_inertia_c = compute_inertia(xc, ref_ids_c, ref_cents_c)
+
+                agent_ids_c, agent_cents_c = run_agent(xc, init_c, K)
+
+                ok_c, msg_c = check_outputs(agent_ids_c, agent_cents_c, B, N, K, D)
+                if not ok_c:
+                    print(f"  OUTPUT CHECK FAILED (seed={cseed}): {msg_c}", file=sys.stderr)
+                    correctness_ok = False
+                    break
+
+                agent_inertia_c = compute_inertia(xc, agent_ids_c, agent_cents_c)
+                rel_err_c = (agent_inertia_c - ref_inertia_c) / ref_inertia_c if ref_inertia_c > 0 else 0.0
+                print(f"  seed={cseed}: ref={ref_inertia_c:.2f} agent={agent_inertia_c:.2f} rel_err={rel_err_c:.6f}", file=sys.stderr)
+
+                if rel_err_c > INERTIA_TOL:
+                    print(f"  CORRECTNESS FAILED (seed={cseed}): rel_error {rel_err_c:.6f} > {INERTIA_TOL}", file=sys.stderr)
+                    correctness_ok = False
+                    break
+
+                del xc, init_c, ref_ids_c, ref_cents_c, agent_ids_c, agent_cents_c
+                torch.cuda.empty_cache()
+
+            if not correctness_ok:
+                results.append({"label": label, "throughput": 0.0, "valid": False})
+                all_valid = False
+                continue
+
+            # 2. Generate timing data with primary seed
             gen = torch.Generator(device=DEVICE)
             gen.manual_seed(SEED + idx)
             x = torch.randn(B, N, D, device=DEVICE, dtype=DTYPE, generator=gen)
-
-            # 2. Generate shared initial centroids (random indices from data)
             indices = torch.randint(0, N, (B, K), device=DEVICE, generator=gen)
             init_centroids = x.gather(1, indices.unsqueeze(-1).expand(-1, -1, D)).clone()
 
-            # 3. Run reference (torch_fallback)
-            ref_ids, ref_centroids = run_reference(x, init_centroids, K)
-            ref_inertia = compute_inertia(x, ref_ids, ref_centroids)
-            print(f"  Reference inertia: {ref_inertia:.2f}", file=sys.stderr)
-
-            # 4. Warmup agent implementation
+            # 3. Warmup agent implementation
             for _ in range(NUM_WARMUP):
                 run_agent(x, init_centroids, K)
             torch.cuda.synchronize()
 
-            # 5. Timed runs with CUDA events
+            # 4. Timed runs with CUDA events
             start_events = [torch.cuda.Event(enable_timing=True) for _ in range(NUM_TIMED)]
             end_events = [torch.cuda.Event(enable_timing=True) for _ in range(NUM_TIMED)]
 
@@ -139,31 +170,6 @@ def main():
             avg_time_ms = sum(times_ms) / len(times_ms)
             avg_time_sec = avg_time_ms / 1000.0
 
-            # 6. Correctness check: shapes and ranges
-            ok, msg = check_outputs(agent_ids, agent_centroids, B, N, K, D)
-            if not ok:
-                print(f"  OUTPUT CHECK FAILED: {msg}", file=sys.stderr)
-                results.append({"label": label, "throughput": 0.0, "valid": False})
-                all_valid = False
-                continue
-
-            # 7. Correctness check: inertia
-            agent_inertia = compute_inertia(x, agent_ids, agent_centroids)
-            print(f"  Agent inertia:     {agent_inertia:.2f}", file=sys.stderr)
-
-            if ref_inertia > 0:
-                rel_error = (agent_inertia - ref_inertia) / ref_inertia
-            else:
-                rel_error = 0.0
-
-            print(f"  Relative error:    {rel_error:.6f}", file=sys.stderr)
-
-            if rel_error > INERTIA_TOL:
-                print(f"  CORRECTNESS FAILED: rel_error {rel_error:.6f} > {INERTIA_TOL}", file=sys.stderr)
-                results.append({"label": label, "throughput": 0.0, "valid": False})
-                all_valid = False
-                continue
-
             # 8. Compute throughput: mega-points-iters/sec
             total_point_iters = B * N * MAX_ITERS
             throughput_mpps = (total_point_iters / avg_time_sec) / 1e6
@@ -174,7 +180,7 @@ def main():
             valid_count += 1
 
             # Free memory between workloads
-            del x, init_centroids, ref_ids, ref_centroids, agent_ids, agent_centroids
+            del x, init_centroids, agent_ids, agent_centroids
             torch.cuda.empty_cache()
 
         except Exception as e:

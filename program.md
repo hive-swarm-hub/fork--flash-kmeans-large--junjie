@@ -23,7 +23,7 @@ The benchmark runs 3 large-scale workloads (all Euclidean, float16, max_iters=10
 | stress | 4 | 262,144 | 128 | 8,192 | Peak compute + memory |
 
 - **Metric**: Geometric mean throughput across all 3 workloads, in mega-points-iters/sec. **Higher is better.**
-- **Correctness**: After running your implementation, inertia is compared to the PyTorch reference (`torch_fallback.py`). Relative error must be ≤ 1%. Output shapes and cluster ID ranges are also verified.
+- **Correctness**: Inertia is compared to the PyTorch reference (`torch_fallback.py`) across **3 random seeds** (42, 137, 271) per workload. Relative error must be ≤ 0.3% on all seeds. Output shapes and cluster ID ranges are also verified. Phase-reduction hacks tuned to a fixed seed are not valid — the implementation must genuinely converge.
 - If **any** workload fails correctness → `valid=false`, score=0.
 
 ## What you CAN modify
@@ -51,6 +51,8 @@ These 6 files in `flash_kmeans/` (total ≤ 2500 lines):
 | Hardware | Single H100 80GB |
 | No external CUDA | No `.cu` files, no `.so` files, no CUTLASS/cuBLAS imports |
 | Triton + torch.compile OK | Standard PyTorch/Triton ecosystem allowed |
+| Inertia tolerance | ≤ 0.3% relative error (vs 1% before) |
+| Correctness seeds | 3 seeds per workload: 42, 137, 271 |
 
 ## Output format
 
